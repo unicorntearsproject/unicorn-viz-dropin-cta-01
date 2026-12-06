@@ -22,10 +22,15 @@ Config section: [cta]
   editor_drip            = true   # animated organic edge sag on box borders
   editor_sparkle         = true   # glinting accents along the panel border
   editor_sparkle_density = 1.0    # multiplier on sparkle particle count
+
+Messages saved in the editor (Ctrl+S) persist in the shared runtime store
+(``vj_api.set_runtime_state``) under ``cta.messages`` and win over
+``[cta] messages`` at the next launch; saving an empty list clears them.
+Saved format, version 1: ``{"version": 1, "messages": [{"text", "icon"}]}``.
 """
 from __future__ import annotations
 
-__version__ = '0.10.0'
+__version__ = '0.10.1'
 
 import logging
 import random
@@ -40,6 +45,12 @@ HELP_ENTRIES = [
     ('CTA', 'Shift+F10', 'CTA: One more song'),
     ('CTA', 'Alt+F9',    'Open CTA message editor'),
 ]
+
+# Runtime-store key and format version for editor-saved messages.  Bump the
+# version with any change to the saved shape and add the upgrade step to
+# CTAController._migrate_saved_messages() in the same commit.
+_SAVED_MESSAGES_KEY = 'cta.messages'
+_SAVED_MESSAGES_VERSION = 1
 
 _DEFAULT_MESSAGES: list[tuple[str, str]] = [
     ('Push the buttons!', '\U0001f44d'),
@@ -134,6 +145,7 @@ class CTAController:
     def set_vj_api(self, api: Any) -> None:
         """Inject the VJApi instance after construction."""
         self._vj_api = api
+        self._load_saved_messages()
         try:
             api.register_midi_actions('CTA', [
                 ('cta_hype',      'Trigger hype CTA'),
@@ -231,6 +243,12 @@ class CTAController:
         """Parse message list from config, falling back to built-in defaults."""
         if not isinstance(raw, list):
             return list(_DEFAULT_MESSAGES)
+        parsed = self._parse_message_items(raw)
+        return parsed if parsed else list(_DEFAULT_MESSAGES)
+
+    @staticmethod
+    def _parse_message_items(raw: list) -> list[tuple[str, str]]:
+        """Parse "text|icon" strings and {text, icon} dicts; blank text is skipped."""
         parsed: list[tuple[str, str]] = []
         for item in raw:
             text = ''
@@ -244,7 +262,64 @@ class CTAController:
                 icon = str(item.get('icon', '') or '').strip()
             if text:
                 parsed.append((text, icon))
-        return parsed if parsed else list(_DEFAULT_MESSAGES)
+        return parsed
+
+    def _load_saved_messages(self) -> None:
+        """Replace the config/default list with editor-saved messages, if any."""
+        getter = getattr(self._vj_api, 'get_runtime_state', None)
+        if not callable(getter):
+            return
+        try:
+            raw = getter(_SAVED_MESSAGES_KEY, None)
+        except Exception as exc:
+            log.warning('CTA: could not read saved messages: %s', exc)
+            return
+        messages = self._migrate_saved_messages(raw)
+        if messages:
+            self._messages = messages
+            self._index = -1
+            log.info('CTA: %d saved messages restored', len(messages))
+
+    def _migrate_saved_messages(self, raw: object) -> list[tuple[str, str]] | None:
+        """Return the message list from a saved payload, upgrading older
+        format versions; None when nothing usable is stored.
+
+        Version 1 is the first saved format (cta-01 0.10.1); there is no
+        older one to upgrade from yet.  A payload from a newer build is left
+        alone and the config/default list is used.
+        """
+        if raw is None:
+            return None
+        version = raw.get('version') if isinstance(raw, dict) else None
+        if not isinstance(version, int) or isinstance(version, bool):
+            log.warning('CTA: saved messages have no format version; ignored')
+            return None
+        if version > _SAVED_MESSAGES_VERSION:
+            log.warning('CTA: saved messages use format %d, newer than this build '
+                        '(%d); using the configured messages', version,
+                        _SAVED_MESSAGES_VERSION)
+            return None
+        items = raw.get('messages')
+        if version != _SAVED_MESSAGES_VERSION or not isinstance(items, list):
+            log.warning('CTA: saved messages (format %d) are unreadable; ignored', version)
+            return None
+        return self._parse_message_items(items) or None
+
+    def _save_messages(self, messages: list[tuple[str, str]]) -> None:
+        """Persist the editor result; an empty list clears the saved override."""
+        setter = getattr(self._vj_api, 'set_runtime_state', None)
+        if not callable(setter):
+            return
+        payload = None
+        if messages:
+            payload = {
+                'version': _SAVED_MESSAGES_VERSION,
+                'messages': [{'text': t, 'icon': i} for t, i in messages],
+            }
+        try:
+            setter(_SAVED_MESSAGES_KEY, payload)
+        except Exception as exc:
+            log.warning('CTA: could not save messages: %s', exc)
 
     # ── Public state ───────────────────────────────────────────────────────────
 
@@ -309,6 +384,7 @@ class CTAController:
         if result is not None:
             self._messages = result if result else list(_DEFAULT_MESSAGES)
             self._index = -1
+            self._save_messages(result)
             log.info('CTA messages updated (%d entries)', len(self._messages))
         self._editor = None
 

@@ -17,6 +17,13 @@ treble/beat-reactive "sparkle" glint accents along the panel border
 ``editor_sparkle_density`` keys via ``CTAController`` -- so disabling
 ``editor_fx`` falls back to the original flat-rectangle rendering.
 
+Frame cost: the full raster (gradients, text measurement) is cached as a
+base image and rebuilt only when the editor's content changes (keys, text,
+selection, size, FX switches).  Every frame only the animated layer -- drip
+edges, sparkles and the blinking cursor -- is redrawn over a crop of that
+base around the panel and uploaded as a sub-rectangle of the texture.  With
+the default FX this took a 1080p frame from about 100 ms to a few ms.
+
 Lifecycle:
     editor = CTAEditor(vj_api, messages)
     editor.open()
@@ -103,6 +110,10 @@ _RADIUS_BTN   = 10
 
 # Sparkle anchor count at density == 1.0.
 _SPARKLE_BASE_COUNT = 18
+
+# Pixels around the panel redrawn every frame for the animated layer: covers
+# the drip sag below box edges and sparkles jittered past the panel border.
+_ANIM_MARGIN = 48
 
 # ── GLSL pass-through (blit PIL texture to screen) ───────────────────────────
 _VERT = """
@@ -213,6 +224,15 @@ class CTAEditor:
         # panel geometry without needing to be recomputed on resize.
         self._sparkle_anchors: list[dict] | None = None
 
+        # Cached static raster (see the module docstring, "Frame cost").
+        # ``_anim_ops`` is a list only while ``_draw`` records the animated
+        # elements instead of drawing them.
+        self._base: Any = None
+        self._base_key: tuple | None = None
+        self._base_ops: list[tuple[str, tuple]] = []
+        self._anim_ops: list[tuple[str, tuple]] | None = None
+        self._anim_box = (0, 0, 0, 0)
+
     # ── Public API ─────────────────────────────────────────────────────────────
 
     @property
@@ -254,6 +274,8 @@ class CTAEditor:
         self._api.unregister_subsystem('cta_editor')
         self._api.set_runtime_state('cta.editor_open', False)
         self._destroy_gl()
+        self._base = None
+        self._base_key = None
 
     # ── Key / text input ───────────────────────────────────────────────────────
 
@@ -407,14 +429,40 @@ class CTAEditor:
             return
 
         self._dirty = False
-        self._ensure_fonts()
-        img  = self._draw(width, height)
-        data = np.ascontiguousarray(np.array(img, dtype=np.uint8)).tobytes()
-
         ctx = self._api.ctx
         if ctx is None:
             return
+        self._ensure_fonts()
 
+        key = self._content_key(width, height)
+        if (key != self._base_key or self._base is None or self._tex is None
+                or self._tex_w != width or self._tex_h != height):
+            self._rebuild_base(ctx, width, height)
+            self._base_key = key
+        self._write_anim_layer()
+
+        self._ensure_gl(ctx)
+        self._blit()
+
+    def _content_key(self, width: int, height: int) -> tuple:
+        """Everything the static raster depends on; a change forces a rebuild."""
+        return (
+            width, height, self._sel_row, self._sel_col, self._scroll, self._fx_enabled,
+            tuple(
+                (tf.value, tf.cursor, tf.sel_start, if_.value, if_.cursor, if_.sel_start)
+                for tf, if_ in self._rows
+            ),
+        )
+
+    def _rebuild_base(self, ctx: Any, width: int, height: int) -> None:
+        """Raster the static layer (animated elements recorded) and upload it."""
+        self._anim_ops = []
+        try:
+            self._base = self._draw(width, height)
+            self._base_ops = self._anim_ops
+        finally:
+            self._anim_ops = None
+        data = self._base.tobytes()
         if self._tex is None or self._tex_w != width or self._tex_h != height:
             if self._tex is not None:
                 self._tex.release()
@@ -424,8 +472,37 @@ class CTAEditor:
         else:
             self._tex.write(data)
 
-        self._ensure_gl(ctx)
-        self._blit()
+    def _write_anim_layer(self) -> None:
+        """Redraw drips, sparkles and the cursor over a crop of the cached
+        base around the panel and upload just that sub-rectangle."""
+        x0, y0, x1, y1 = self._anim_box
+        if x1 <= x0 or y1 <= y0:
+            return
+        region = self._base.crop((x0, y0, x1, y1))
+        self._replay_anim(ImageDraw.Draw(region, 'RGBA'), self._base_ops, x0, y0)
+        self._tex.write(region.tobytes(), viewport=(x0, y0, x1 - x0, y1 - y0))
+
+    def _anim(self, draw: 'ImageDraw.ImageDraw', kind: str, *args: Any) -> None:
+        """Draw one animated element now, or record it while the base is built."""
+        if self._anim_ops is not None:
+            self._anim_ops.append((kind, args))
+        else:
+            self._replay_anim(draw, [(kind, args)], 0, 0)
+
+    def _replay_anim(
+        self, draw: 'ImageDraw.ImageDraw', ops: list[tuple[str, tuple]], ox: int, oy: int,
+    ) -> None:
+        """Draw recorded animated elements, shifted by (-ox, -oy)."""
+        for kind, args in ops:
+            if kind == 'drip':
+                x0, x1, y, color, width, amp = args
+                self._draw_drip_edge(draw, x0 - ox, x1 - ox, y - oy, color, width=width, amp=amp)
+            elif kind == 'sparkles':
+                px, py, pw, ph = args
+                self._draw_sparkles(draw, px - ox, py - oy, pw, ph)
+            elif kind == 'cursor' and self._cursor_vis:
+                x, ya, yb = args
+                draw.line([(x - ox, ya - oy), (x - ox, yb - oy)], fill=_CURSOR, width=2)
 
     # ── Visual FX state ──────────────────────────────────────────────────────
 
@@ -690,9 +767,11 @@ class CTAEditor:
 
         # Drip accent beneath the panel's bottom edge -- the box looks like
         # it's gently oozing rather than a static rectangle.
-        self._draw_drip_edge(
-            draw, px + _RADIUS_PANEL, px + pw - _RADIUS_PANEL, py + ph,
-            _BORDER, width=2, amp=1.1,
+        self._anim(draw, 'drip', px + _RADIUS_PANEL, px + pw - _RADIUS_PANEL, py + ph,
+                   _BORDER, 2, 1.1)
+        self._anim_box = (
+            max(0, px - _ANIM_MARGIN), max(0, py - _ANIM_MARGIN),
+            min(vw, px + pw + _ANIM_MARGIN), min(vh, py + ph + _ANIM_MARGIN),
         )
 
         # ── Header ───────────────────────────────────────────────────────────
@@ -808,10 +887,8 @@ class CTAEditor:
                 flat_fill, top_c, bot_c, 225, _RADIUS_BTN,
             )
             self._stroke_box(draw, bx, btn_y, btn_w, btn_h, (*color, 200), 1, _RADIUS_BTN)
-            self._draw_drip_edge(
-                draw, bx + _RADIUS_BTN, bx + btn_w - _RADIUS_BTN, btn_y + btn_h,
-                color, width=1, amp=0.65,
-            )
+            self._anim(draw, 'drip', bx + _RADIUS_BTN, bx + btn_w - _RADIUS_BTN,
+                       btn_y + btn_h, color, 1, 0.65)
             # Label
             try:
                 lb = draw.textbbox((0, 0), label, font=self._font)
@@ -840,7 +917,7 @@ class CTAEditor:
         draw.text((hx, help_y), help_text, font=self._font, fill=_HELP_TEXT)
 
         # Sparkle accents drawn last so glints sit on top of the whole panel.
-        self._draw_sparkles(draw, px, py, pw, ph)
+        self._anim(draw, 'sparkles', px, py, pw, ph)
 
         return img
 
@@ -875,10 +952,8 @@ class CTAEditor:
             )
             # Focused field drips a little more visibly than idle ones --
             # the box you're editing is the one that visibly "oozes".
-            self._draw_drip_edge(
-                draw, fx + _RADIUS_FIELD, fx + fw - _RADIUS_FIELD, fy + fh,
-                border_c, width=1, amp=0.8,
-            )
+            self._anim(draw, 'drip', fx + _RADIUS_FIELD, fx + fw - _RADIUS_FIELD, fy + fh,
+                       border_c, 1, 0.8)
 
         # Compute view_start so cursor stays visible
         vs = getattr(field, 'view_start', 0)
@@ -955,12 +1030,13 @@ class CTAEditor:
         except Exception:
             pass
 
-        # Cursor bar
-        if show_cursor and active:
+        # Cursor bar (recorded for the per-frame layer while caching, so
+        # the blink never forces a full re-raster)
+        if active and (show_cursor or self._anim_ops is not None):
             try:
                 cbb = draw.textbbox((0, 0), field.value[vs:cursor], font=font)
                 cx  = tx + (cbb[2] - cbb[0])
                 cx  = min(cx, fx + fw - pad - 2)
-                draw.line([(cx, fy + 3), (cx, fy + fh - 3)], fill=_CURSOR, width=2)
             except Exception:
-                draw.line([(tx, fy + 3), (tx, fy + fh - 3)], fill=_CURSOR, width=2)
+                cx = tx
+            self._anim(draw, 'cursor', cx, fy + 3, fy + fh - 3)

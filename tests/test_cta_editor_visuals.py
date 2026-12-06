@@ -303,7 +303,7 @@ def test_update_fx_does_not_force_dirty_when_fx_fully_disabled() -> None:
 def gl_ctx():
     moderngl = pytest.importorskip('moderngl')
     try:
-        ctx = moderngl.create_standalone_context()
+        ctx = moderngl.create_standalone_context(require=330, backend='egl')
     except Exception as exc:  # pragma: no cover - environment dependent
         pytest.skip(f'no headless GL context: {exc}')
     yield ctx

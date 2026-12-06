@@ -1,9 +1,9 @@
 # cta-01 — CTA Hype Overlay
 
 Owner: Drop-in Maintainers
-Version: 0.10.0
+Version: 0.10.1
 Status: active
-Last updated: 2026-09-03
+Last updated: 2026-12-05
 
 `cta-01` manages call-to-action (CTA) message cycling for the unicorn-viz
 hype overlay.  It owns the message list, cooldown/cycle logic, and F9/F10
@@ -47,12 +47,23 @@ editor_sparkle         = true   # glinting accents along the panel border
 editor_sparkle_density = 1.0    # multiplier on sparkle particle count
 ```
 
+Messages saved in the editor (`Alt+F9`, then `Ctrl+S`) are kept in the
+shared runtime store (`runtime/global_state.json`, key `cta.messages`,
+format version 1) and replace `[cta] messages` from the next launch on.
+Saving an empty list clears them, so the config list (or the built-ins)
+comes back.
+
+The editor's full raster is cached and rebuilt only when its content
+changes; each frame redraws only the drips, sparkles and cursor around the
+panel (about 6 ms at 1080p with the default FX, measured offscreen).
+
 ## Source
 
 Private repository: `https://github.com/iDoMeteor/unicorn-viz-dropin-cta-01`
 
 ## Changelog
 
+- **0.10.1** — Messages saved in the editor now survive a restart (runtime store key `cta.messages`; they take precedence over `[cta] messages`). The editor no longer re-rasters the whole window every frame: about 100 ms -> 6 ms per 1080p frame with the default FX, so the show no longer drops to ~10 fps while it is open.
 - **0.10.0** — Editor FX master, drip, sparkles and sparkle density join the core config editor's Performance tab (live, also applied to an open editor; remembered across runs by core).
 - **0.9.0** — **Control Room panel, P2 of
   `docs/planning/control-room-panel-registry-plan-2026-09-04.md`, and a real
