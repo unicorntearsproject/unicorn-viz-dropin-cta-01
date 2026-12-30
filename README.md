@@ -59,7 +59,7 @@ panel (about 6 ms at 1080p with the default FX, measured offscreen).
 
 ## Source
 
-Private repository: `https://github.com/iDoMeteor/unicorn-viz-dropin-cta-01`
+Private repository: `https://github.com/unicorntearsproject/unicorn-viz-dropin-cta-01`
 
 ## Changelog
 
